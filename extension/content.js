@@ -32,7 +32,12 @@
     on_run: 'Technical Round',
     on_submit: '30-sec Defense',
     on_wrong: 'Debug This',
+    on_accepted: 'Accepted ✓',
   };
+
+  // PR #5: Backend URL — update for production deployment.
+  // Set BACKEND_URL to your deployed Render URL when going to production.
+  const BACKEND_URL = 'http://localhost:8000';
 
   // Global UI Overlay State
   const uiState = {
@@ -40,11 +45,17 @@
     isMinimized: false,
     isClosed: false,
     currentQuestion: null, // Professional question string
-    currentTrigger: null,  // 'on_run' | 'on_submit' | 'on_wrong'
+    currentTrigger: null,  // 'on_run' | 'on_submit' | 'on_wrong' | 'on_accepted'
     currentPattern: null,  // e.g. 'hashmap'
     showingHint: false,
     answerText: '',            // PR #4: user's submitted answer text
     hasSubmittedAnswer: false, // PR #4: whether the user has submitted an answer
+    // PR #5: AI follow-up state (only for on_accepted)
+    aiLoading: false,       // true while waiting for backend
+    aiFollowUp: null,       // string: the AI-generated follow-up question
+    aiError: null,          // string: error message to show with retry option
+    lastAcceptedSlug: null, // slug of last accepted submission (dedup)
+    lastAcceptedCode: null, // code of last accepted submission (dedup)
   };
 
   function getQuestionBank() {
@@ -141,6 +152,10 @@
         // PR #4: clear previous answer state on new question
         uiState.answerText = '';
         uiState.hasSubmittedAnswer = false;
+        // PR #5: clear AI state on new deterministic trigger
+        uiState.aiLoading = false;
+        uiState.aiFollowUp = null;
+        uiState.aiError = null;
         renderOverlay();
       }
     } catch (err) {
@@ -173,6 +188,9 @@
       console.log(`${LOG_PREFIX} RESULT (${triggerAction}):`, text);
       if (text.startsWith('Wrong Answer')) {
         handleQuestionTrigger('on_wrong');
+      } else if (text === 'Accepted' && triggerAction === 'submit') {
+        // PR #5: Only trigger AI follow-up when Submit (not Run) is Accepted
+        handleAccepted();
       }
       return true;
     }
@@ -191,6 +209,86 @@
     });
     state.observers.push(observer);
     reportIfPresent();
+  }
+
+  // ---------------------------------------------------------------------
+  // PR #5: Accepted handling — fetch AI follow-up from backend
+  // ---------------------------------------------------------------------
+  async function handleAccepted() {
+    const slug = getProblemSlug(location.href);
+    const { code } = await getCurrentCode();
+
+    // Deduplication: skip if same slug + same code already triggered a request
+    if (slug && slug === uiState.lastAcceptedSlug && code === uiState.lastAcceptedCode) {
+      console.log(`${LOG_PREFIX} Accepted dedup: same slug+code already handled`);
+      return;
+    }
+
+    console.log(`${LOG_PREFIX} Accepted — requesting AI follow-up (slug: ${slug})`);
+
+    // Update dedup keys
+    uiState.lastAcceptedSlug = slug;
+    uiState.lastAcceptedCode = code;
+
+    // Switch to the "accepted" trigger display, clear prior state
+    uiState.currentTrigger = 'on_accepted';
+    uiState.currentPattern = null;
+    uiState.showingHint = false;
+    uiState.answerText = '';
+    uiState.hasSubmittedAnswer = false;
+    uiState.aiLoading = true;
+    uiState.aiFollowUp = null;
+    uiState.aiError = null;
+    // Provide a placeholder question so the overlay stays visible
+    uiState.currentQuestion = '…';
+    uiState.isClosed = false;
+    uiState.isMinimized = false;
+    renderOverlay();
+
+    try {
+      const resp = await fetch(`${BACKEND_URL}/followup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: slug || 'unknown',
+          code: code || '# (no code captured)',
+          tone: uiState.mode,
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+
+      if (!resp.ok) {
+        let detail = `Server error (${resp.status})`;
+        try {
+          const errJson = await resp.json();
+          if (errJson && errJson.detail) detail = errJson.detail;
+        } catch (_) {}
+        throw new Error(detail);
+      }
+
+      const data = await resp.json();
+      const question = (data && typeof data.question === 'string' && data.question.trim())
+        ? data.question.trim()
+        : null;
+
+      if (!question) {
+        throw new Error('Unexpected response from server.');
+      }
+
+      uiState.currentQuestion = question;
+      uiState.aiFollowUp = question;
+      uiState.aiLoading = false;
+      uiState.aiError = null;
+      console.log(`${LOG_PREFIX} AI follow-up received: ${question}`);
+    } catch (err) {
+      console.warn(`${LOG_PREFIX} AI follow-up error:`, err);
+      uiState.aiLoading = false;
+      uiState.aiFollowUp = null;
+      uiState.aiError = err && err.message ? err.message : 'Could not reach the AI backend.';
+      // Keep a dummy question so overlay stays visible
+      uiState.currentQuestion = '(follow-up unavailable)';
+    }
+    renderOverlay();
   }
 
   // ---------------------------------------------------------------------
@@ -486,43 +584,42 @@
 
     const qb = getQuestionBank();
     const isGenZ = uiState.mode === 'genz';
-    const displayText = isGenZ && qb && qb.getGenZQuestion
+    const isAccepted = uiState.currentTrigger === 'on_accepted';
+
+    // For accepted AI follow-up, skip the GenZ mapping (AI already honoured tone)
+    const displayText = (!isAccepted && isGenZ && qb && qb.getGenZQuestion)
       ? qb.getGenZQuestion(uiState.currentQuestion)
       : uiState.currentQuestion;
 
     const triggerLabel = TRIGGER_LABELS[uiState.currentTrigger] || 'Technical Question';
-    const patternTag = (uiState.currentPattern || 'general').replace('_', ' ');
+    const patternTag = isAccepted
+      ? 'AI follow-up'
+      : (uiState.currentPattern || 'general').replace('_', ' ');
 
-    // PR #4: build the body content depending on answer submission state
-    let answerAreaHtml;
-    if (uiState.hasSubmittedAnswer) {
-      // Submitted state: show the user's answer and acknowledgment
-      const ackText = getAcknowledgment(uiState.mode);
-      answerAreaHtml = `
-        <div class="lc-companion-answer-submitted">
-          <div class="lc-companion-answer-label">Your answer</div>
-          <div class="lc-companion-answer-display">${escapeHtml(uiState.answerText)}</div>
-          <div class="lc-companion-ack-box">${escapeHtml(ackText)}</div>
-        </div>
-      `;
-    } else {
-      // Input state: textarea + Submit Answer button
-      answerAreaHtml = `
-        <form class="lc-companion-answer-form" autocomplete="off">
-          <label class="lc-companion-answer-label" for="lc-companion-answer-input">Your answer</label>
-          <textarea
-            id="lc-companion-answer-input"
-            class="lc-companion-answer-textarea"
-            placeholder="Type your answer here…"
-            rows="3"
-            aria-label="Type your answer"
-          >${escapeHtml(uiState.answerText)}</textarea>
-          <div class="lc-companion-actions">
-            <button type="button" class="lc-companion-btn lc-companion-btn-secondary lc-companion-action-hint">${uiState.showingHint ? 'Hide Hint' : "I don't know"}</button>
-            <button type="submit" class="lc-companion-btn lc-companion-btn-primary lc-companion-action-submit">Submit Answer</button>
+    // PR #5: build the body depending on whether this is an AI follow-up
+    let bodyHtml;
+    if (isAccepted) {
+      if (uiState.aiLoading) {
+        bodyHtml = `
+          <div class="lc-companion-ai-loading">
+            <span class="lc-companion-spinner" aria-hidden="true"></span>
+            <span>Generating your follow-up question…</span>
           </div>
-        </form>
-      `;
+        `;
+      } else if (uiState.aiError) {
+        bodyHtml = `
+          <div class="lc-companion-ai-error">
+            <p class="lc-companion-ai-error-msg">${escapeHtml(uiState.aiError)}</p>
+            <button type="button" class="lc-companion-btn lc-companion-btn-primary lc-companion-action-retry">Retry</button>
+          </div>
+        `;
+      } else {
+        // Success — show the AI follow-up question with same answer interaction
+        bodyHtml = buildAnswerAreaHtml();
+      }
+    } else {
+      // Deterministic question flow (Run / Submit / Wrong Answer)
+      bodyHtml = buildAnswerAreaHtml();
     }
 
     panel.innerHTML = `
@@ -545,15 +642,15 @@
           <span class="lc-companion-badge">${escapeHtml(triggerLabel)}</span>
           <span class="lc-companion-pattern-tag">${escapeHtml(patternTag)}</span>
         </div>
-        <p class="lc-companion-question-text">${escapeHtml(displayText)}</p>
+        ${uiState.aiLoading ? '' : `<p class="lc-companion-question-text">${escapeHtml(displayText)}</p>`}
         ${
-          uiState.showingHint
+          (!isAccepted && uiState.showingHint)
             ? `<div class="lc-companion-hint-box">💡 ${escapeHtml(getHint(uiState.currentPattern, uiState.currentTrigger, uiState.mode))}</div>`
             : ''
         }
-        ${answerAreaHtml}
+        ${bodyHtml}
         ${
-          uiState.hasSubmittedAnswer
+          (!isAccepted && uiState.hasSubmittedAnswer)
             ? `<div class="lc-companion-actions lc-companion-actions-submitted">
                 <button type="button" class="lc-companion-btn lc-companion-btn-secondary lc-companion-action-hint">${uiState.showingHint ? 'Hide Hint' : "I don't know"}</button>
                 <button type="button" class="lc-companion-btn lc-companion-btn-secondary lc-companion-action-tryagain">Try Again</button>
@@ -571,8 +668,18 @@
       btn.addEventListener('click', (e) => {
         const mode = e.currentTarget.getAttribute('data-mode');
         if (mode && uiState.mode !== mode) {
+          // PR #4 bug fix: save textarea value before re-render so text isn't lost
+          const ta = panel.querySelector('.lc-companion-answer-textarea');
+          if (ta) uiState.answerText = ta.value;
           uiState.mode = mode;
           renderOverlay();
+          // Belt-and-suspenders: directly update hint box text if still visible
+          if (uiState.showingHint) {
+            const hintBox = panel.querySelector('.lc-companion-hint-box');
+            if (hintBox) {
+              hintBox.textContent = '💡 ' + getHint(uiState.currentPattern, uiState.currentTrigger, mode);
+            }
+          }
         }
       });
     });
@@ -648,6 +755,47 @@
         renderOverlay();
       });
     }
+
+    // PR #5: Retry — re-trigger handleAccepted with dedup keys cleared
+    const retryBtn = panel.querySelector('.lc-companion-action-retry');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', () => {
+        // Clear dedup so retry is not skipped
+        uiState.lastAcceptedSlug = null;
+        uiState.lastAcceptedCode = null;
+        handleAccepted();
+      });
+    }
+  }
+
+  // Helper: builds the answer interaction HTML (shared by deterministic and AI flows)
+  function buildAnswerAreaHtml() {
+    if (uiState.hasSubmittedAnswer) {
+      const ackText = getAcknowledgment(uiState.mode);
+      return `
+        <div class="lc-companion-answer-submitted">
+          <div class="lc-companion-answer-label">Your answer</div>
+          <div class="lc-companion-answer-display">${escapeHtml(uiState.answerText)}</div>
+          <div class="lc-companion-ack-box">${escapeHtml(ackText)}</div>
+        </div>
+      `;
+    }
+    return `
+      <form class="lc-companion-answer-form" autocomplete="off">
+        <label class="lc-companion-answer-label" for="lc-companion-answer-input">Your answer</label>
+        <textarea
+          id="lc-companion-answer-input"
+          class="lc-companion-answer-textarea"
+          placeholder="Type your answer here…"
+          rows="3"
+          aria-label="Type your answer"
+        >${escapeHtml(uiState.answerText)}</textarea>
+        <div class="lc-companion-actions">
+          <button type="button" class="lc-companion-btn lc-companion-btn-secondary lc-companion-action-hint">${uiState.showingHint ? 'Hide Hint' : "I don't know"}</button>
+          <button type="submit" class="lc-companion-btn lc-companion-btn-primary lc-companion-action-submit">Submit Answer</button>
+        </div>
+      </form>
+    `;
   }
 
   function escapeHtml(str) {
@@ -672,6 +820,10 @@
     // PR #4: clear answer state on new question
     uiState.answerText = '';
     uiState.hasSubmittedAnswer = false;
+    // PR #5: clear AI state
+    uiState.aiLoading = false;
+    uiState.aiFollowUp = null;
+    uiState.aiError = null;
     renderOverlay();
   };
   window.__lcCompanion.hide = function hide() {
@@ -708,6 +860,8 @@
       document,
     });
   };
+  // PR #5: expose for manual testing in the browser console
+  window.__lcCompanion.testAccepted = handleAccepted;
 
   // ---------------------------------------------------------------------
   // Init / SPA Navigation
@@ -741,6 +895,12 @@
     // PR #4: clear answer state on new problem
     uiState.answerText = '';
     uiState.hasSubmittedAnswer = false;
+    // PR #5: clear AI state on new problem
+    uiState.aiLoading = false;
+    uiState.aiFollowUp = null;
+    uiState.aiError = null;
+    uiState.lastAcceptedSlug = null;
+    uiState.lastAcceptedCode = null;
 
     console.log(`${LOG_PREFIX} initialized for`, location.href);
     injectPageBridge();

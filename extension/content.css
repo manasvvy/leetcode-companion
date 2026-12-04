@@ -360,3 +360,52 @@
 .lc-companion-actions-submitted {
   justify-content: space-between;
 }
+
+/* ---------------------------------------------------------------------
+   Section 6. PR #5 — AI Follow-up States
+   --------------------------------------------------------------------- */
+
+/* Loading state container */
+.lc-companion-ai-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 10px;
+  color: #a1a1aa;
+  font-size: 12px;
+}
+
+/* CSS-only spinner */
+.lc-companion-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid #3f3f46;
+  border-top-color: #6366f1;
+  border-radius: 50%;
+  animation: lc-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes lc-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Error state container */
+.lc-companion-ai-error {
+  padding: 10px 0 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lc-companion-ai-error-msg {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #fca5a5;
+  background-color: #1c0a0a;
+  border: 1px solid #7f1d1d;
+  border-radius: 6px;
+}
